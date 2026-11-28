@@ -84,7 +84,7 @@ struct DenoiseState {
   kiss_fft_cpx delayed_P[FREQ_SIZE];
   float delayed_Ex[NB_BANDS], delayed_Ep[NB_BANDS];
   float delayed_Exp[NB_BANDS];
-
+  int flushed;
 };
 
 static void compute_band_energy(float *bandE, const kiss_fft_cpx *X) {
@@ -501,5 +501,33 @@ float rnnoise_process_frame(DenoiseState *st, float *out, const float *in) {
   RNN_COPY(st->delayed_Ep, Ep, NB_BANDS);
   RNN_COPY(st->delayed_Exp, Exp, NB_BANDS);
   return vad_prob;
+}
+
+float rnnoise_process_frame_flush(DenoiseState *st, float *out, float *final_gain) {
+  int i;
+  float gf[FREQ_SIZE];
+
+  if (st->flushed) return -1.0f;
+  st->flushed = 1;
+
+  rnn_pitch_filter(st->delayed_X, st->delayed_P,
+                   st->delayed_Ex, st->delayed_Ep, st->delayed_Exp,
+                   st->lastg);
+
+  interp_band_gain(gf, st->lastg);
+  for (i = 0; i < FREQ_SIZE; i++) {
+    st->delayed_X[i].r *= gf[i];
+    st->delayed_X[i].i *= gf[i];
+  }
+
+  frame_synthesis(st, out, st->delayed_X);
+
+  if (final_gain != NULL) {
+    for (i = 0; i < NB_BANDS; i++) {
+      final_gain[i] = st->lastg[i];
+    }
+  }
+
+  return 0.0f;
 }
 

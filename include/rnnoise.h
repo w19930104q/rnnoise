@@ -94,6 +94,21 @@ RNNOISE_EXPORT void rnnoise_destroy(DenoiseState *st);
 RNNOISE_EXPORT float rnnoise_process_frame(DenoiseState *st, float *out, const float *in);
 
 /**
+ * Flush the final delayed frame from the processing pipeline.
+ * Call once after all input frames have been delivered to rnnoise_process_frame().
+ *
+ * Delivers the last frame of denoised audio held in the pipeline delay,
+ * the final per-band gain, and a completion indicator.
+ *
+ * @param st          DenoiseState
+ * @param out         Output buffer (at least rnnoise_get_frame_size() samples)
+ * @param final_gain  Optional: receives NB_BANDS (32) final per-band gains. May be NULL.
+ * @return            VAD probability (0..1) of the flushed frame on success,
+ *                    -1.0f if the state was already flushed (idle).
+ */
+RNNOISE_EXPORT float rnnoise_process_frame_flush(DenoiseState *st, float *out, float *final_gain);
+
+/**
  * Load a model from a memory buffer
  *
  * It must be deallocated with rnnoise_model_free() and the buffer must remain
