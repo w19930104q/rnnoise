@@ -45,6 +45,18 @@
 
 #define SQUARE(x) ((x)*(x))
 
+/* Reset-pacing: after a mic switch, prime window buffers with real audio
+   before clearing RNN state, then stabilize with 20-ms strides.
+   Sequence: IDLE -> PHASE1 (5×10ms) -> internal reset -> PHASE2 (5×20ms) -> IDLE */
+#define RESET_PACING_PHASE1_FRAMES 5
+#define RESET_PACING_PHASE2_FRAMES 5
+
+enum {
+  RESET_PACING_IDLE = 0,
+  RESET_PACING_PHASE1,
+  RESET_PACING_PHASE2,
+};
+
 
 #ifndef TRAINING
 #define TRAINING 0
@@ -84,7 +96,8 @@ struct DenoiseState {
   kiss_fft_cpx delayed_P[FREQ_SIZE];
   float delayed_Ex[NB_BANDS], delayed_Ep[NB_BANDS];
   float delayed_Exp[NB_BANDS];
-
+  int reset_pacing_state;
+  int reset_pacing_count;
 };
 
 static void compute_band_energy(float *bandE, const kiss_fft_cpx *X) {
@@ -284,6 +297,8 @@ int rnnoise_get_frame_size(void) {
 
 int rnnoise_init(DenoiseState *st, RNNModel *model) {
   memset(st, 0, sizeof(*st));
+  st->reset_pacing_state = RESET_PACING_IDLE;
+  st->reset_pacing_count = 0;
 #if !TRAINING
   if (model != NULL) {
     WeightArray *list;
@@ -323,6 +338,8 @@ DenoiseState *rnnoise_create(RNNModel *model) {
 void rnnoise_destroy(DenoiseState *st) {
   free(st);
 }
+
+static void reset_pacing_internal_reset(DenoiseState *st);
 
 #if TRAINING
 extern int lowpass;
@@ -500,6 +517,172 @@ float rnnoise_process_frame(DenoiseState *st, float *out, const float *in) {
   RNN_COPY(st->delayed_Ex, Ex, NB_BANDS);
   RNN_COPY(st->delayed_Ep, Ep, NB_BANDS);
   RNN_COPY(st->delayed_Exp, Exp, NB_BANDS);
+
+  /* Reset-pacing phase-1: warm up window buffers, then trigger internal reset. */
+  if (st->reset_pacing_state == RESET_PACING_PHASE1) {
+    st->reset_pacing_count++;
+    if (st->reset_pacing_count >= RESET_PACING_PHASE1_FRAMES) {
+      reset_pacing_internal_reset(st);
+      st->reset_pacing_state = RESET_PACING_PHASE2;
+      st->reset_pacing_count = 0;
+    }
+  }
+
+  return vad_prob;
+}
+
+void rnnoise_reset_pacing_begin(DenoiseState *st) {
+  st->reset_pacing_state = RESET_PACING_PHASE1;
+  st->reset_pacing_count = 0;
+}
+
+void rnnoise_reset_pacing_cancel(DenoiseState *st) {
+  st->reset_pacing_state = RESET_PACING_IDLE;
+  st->reset_pacing_count = 0;
+}
+
+static void reset_pacing_internal_reset(DenoiseState *st) {
+  /* Clear RNN state (GRU + conv memories) but keep window buffers
+     (analysis_mem, synthesis_mem, pitch_buf) which are now primed
+     with real audio from phase-1 frames. */
+  memset(&st->rnn, 0, sizeof(st->rnn));
+  RNN_CLEAR(st->lastg, NB_BANDS);
+  st->last_gain = 0;
+  st->last_period = 0;
+  st->mem_hp_x[0] = 0;
+  st->mem_hp_x[1] = 0;
+  RNN_CLEAR(st->delayed_X, FREQ_SIZE);
+  RNN_CLEAR(st->delayed_P, FREQ_SIZE);
+  RNN_CLEAR(st->delayed_Ex, NB_BANDS);
+  RNN_CLEAR(st->delayed_Ep, NB_BANDS);
+  RNN_CLEAR(st->delayed_Exp, NB_BANDS);
+}
+
+float rnnoise_process_frame_20ms(DenoiseState *st, float *out, const float *in) {
+  /* 20-ms stride (960 samples at 48 kHz): one full window, no overlap.
+     Used during reset-pacing phase 2 to rapidly stabilise the RNN. */
+  int i;
+  kiss_fft_cpx X[FREQ_SIZE];
+  kiss_fft_cpx P[FREQ_SIZE];
+  float Ex[NB_BANDS], Ep[NB_BANDS];
+  float Exp[NB_BANDS];
+  float features[NB_FEATURES];
+  float g[NB_BANDS];
+  float gf[FREQ_SIZE]={1};
+  float vad_prob = 0;
+  int silence;
+  static const float a_hp[2] = {-1.99599, 0.99600};
+  static const float b_hp[2] = {-2, 1};
+  float frame[WINDOW_SIZE];
+
+  /* Highpass the full 20-ms frame. */
+  rnn_biquad(frame, st->mem_hp_x, in, b_hp, a_hp, WINDOW_SIZE);
+
+  /* Analysis: single 960-point window, no overlap with previous frame. */
+  apply_window(frame);
+  forward_transform(X, frame);
+  compute_band_energy(Ex, X);
+
+  /* Pitch: use the full 960-sample buffer. */
+  RNN_MOVE(st->pitch_buf, &st->pitch_buf[WINDOW_SIZE], PITCH_BUF_SIZE-WINDOW_SIZE);
+  RNN_COPY(&st->pitch_buf[PITCH_BUF_SIZE-WINDOW_SIZE], in, WINDOW_SIZE);
+  {
+    float pitch_buf[PITCH_BUF_SIZE>>1];
+    int pitch_index;
+    float gain;
+    float *(pre[1]);
+    pre[0] = &st->pitch_buf[0];
+    rnn_pitch_downsample(pre, pitch_buf, PITCH_BUF_SIZE, 1);
+    rnn_pitch_search(pitch_buf+(PITCH_MAX_PERIOD>>1), pitch_buf, PITCH_FRAME_SIZE,
+                 PITCH_MAX_PERIOD-3*PITCH_MIN_PERIOD, &pitch_index);
+    pitch_index = PITCH_MAX_PERIOD-pitch_index;
+    gain = rnn_remove_doubling(pitch_buf, PITCH_MAX_PERIOD, PITCH_MIN_PERIOD,
+            PITCH_FRAME_SIZE, &pitch_index, st->last_period, st->last_gain);
+    st->last_period = pitch_index;
+    st->last_gain = gain;
+  }
+  {
+    float p[WINDOW_SIZE];
+    for (i=0;i<WINDOW_SIZE;i++)
+      p[i] = st->pitch_buf[PITCH_BUF_SIZE-WINDOW_SIZE-st->last_period+i];
+    apply_window(p);
+    forward_transform(P, p);
+  }
+  compute_band_energy(Ep, P);
+  compute_band_corr(Exp, X, P);
+  for (i=0;i<NB_BANDS;i++) Exp[i] = Exp[i]/sqrt(.001+Ex[i]*Ep[i]);
+
+  {
+    float Ly[NB_BANDS];
+    float E = 0;
+    float logMax = -2;
+    float follow = -2;
+    dct(&features[NB_BANDS], Exp);
+    features[2*NB_BANDS] = .01*(st->last_period-300);
+    for (i=0;i<NB_BANDS;i++) {
+      Ly[i] = log10(1e-2+Ex[i]);
+      Ly[i] = MAX16(logMax-7, MAX16(follow-1.5, Ly[i]));
+      logMax = MAX16(logMax, Ly[i]);
+      follow = MAX16(follow-1.5, Ly[i]);
+      E += Ex[i];
+    }
+    if (!TRAINING && E < 0.04) {
+      RNN_CLEAR(features, NB_FEATURES);
+      silence = 1;
+    } else {
+      silence = 0;
+    }
+    dct(features, Ly);
+    features[0] -= 12;
+    features[1] -= 4;
+  }
+
+  if (!silence) {
+#if !TRAINING
+    compute_rnn(&st->model, &st->rnn, g, &vad_prob, features, st->arch);
+#endif
+    rnn_pitch_filter(X, P, Ex, Ep, Exp, g);
+    for (i=0;i<NB_BANDS;i++) {
+      float alpha = .6f;
+      g[i] = MAX16(g[i], alpha*st->lastg[i]);
+      st->lastg[i] = MIN16(1.f, g[i]*(st->delayed_Ex[i]+1e-3)/(Ex[i]+1e-3));
+    }
+    interp_band_gain(gf, g);
+    for (i=0;i<FREQ_SIZE;i++) {
+      X[i].r *= gf[i];
+      X[i].i *= gf[i];
+    }
+  }
+
+  /* Synthesis: 960-point IFFT, no overlap-add with previous output. */
+  {
+    float x_full[WINDOW_SIZE];
+    inverse_transform(x_full, X);
+    apply_window(x_full);
+    for (i=0;i<WINDOW_SIZE;i++) out[i] = x_full[i];
+  }
+
+  /* Save the last 480 samples so that when we resume normal 10-ms stride,
+     analysis_mem and synthesis_mem are correctly populated. */
+  RNN_COPY(st->analysis_mem, &in[FRAME_SIZE], FRAME_SIZE);
+  RNN_COPY(st->synthesis_mem, &out[FRAME_SIZE], FRAME_SIZE);
+
+  /* Update delayed state for potential next 20-ms frame or fallback. */
+  RNN_COPY(st->delayed_X, X, FREQ_SIZE);
+  RNN_COPY(st->delayed_P, P, FREQ_SIZE);
+  RNN_COPY(st->delayed_Ex, Ex, NB_BANDS);
+  RNN_COPY(st->delayed_Ep, Ep, NB_BANDS);
+  RNN_COPY(st->delayed_Exp, Exp, NB_BANDS);
+
+  /* Advance pacing state machine. */
+  if (st->reset_pacing_state == RESET_PACING_PHASE2) {
+    st->reset_pacing_count++;
+    if (st->reset_pacing_count >= RESET_PACING_PHASE2_FRAMES) {
+      st->reset_pacing_state = RESET_PACING_IDLE;
+      st->reset_pacing_count = 0;
+    }
+  }
+
   return vad_prob;
 }
 

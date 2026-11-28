@@ -94,6 +94,36 @@ RNNOISE_EXPORT void rnnoise_destroy(DenoiseState *st);
 RNNOISE_EXPORT float rnnoise_process_frame(DenoiseState *st, float *out, const float *in);
 
 /**
+ * Begin a paced reset sequence for microphone-switch scenarios.
+ *
+ * After this call, feed 5 normal 10-ms frames via rnnoise_process_frame()
+ * to prime the analysis/synthesis windows with real audio. The library
+ * internally resets the RNN, gain, and pitch state while keeping the
+ * now-primed window buffers. Then feed 5 x 20-ms (960-sample) frames via
+ * rnnoise_process_frame_20ms() to rapidly stabilise the RNN. After the
+ * fifth 20-ms frame the state machine returns to idle and normal 10-ms
+ * processing resumes.
+ */
+RNNOISE_EXPORT void rnnoise_reset_pacing_begin(DenoiseState *st);
+
+/**
+ * Cancel a pending or in-progress reset-pacing sequence, keeping the
+ * current window state intact.
+ */
+RNNOISE_EXPORT void rnnoise_reset_pacing_cancel(DenoiseState *st);
+
+/**
+ * Process a 20-ms (960-sample) frame during reset-pacing phase 2.
+ *
+ * in and out must each hold rnnoise_get_frame_size() * 2 samples.
+ * The window is processed with no overlap between consecutive 20-ms
+ * frames, trading temporal smoothness for faster RNN stabilisation.
+ * After the pacing sequence completes, resume normal
+ * rnnoise_process_frame() with 10-ms frames.
+ */
+RNNOISE_EXPORT float rnnoise_process_frame_20ms(DenoiseState *st, float *out, const float *in);
+
+/**
  * Load a model from a memory buffer
  *
  * It must be deallocated with rnnoise_model_free() and the buffer must remain
