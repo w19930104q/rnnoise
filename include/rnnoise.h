@@ -50,6 +50,7 @@ extern "C" {
 
 typedef struct DenoiseState DenoiseState;
 typedef struct RNNModel RNNModel;
+typedef struct RnnoiseStereoState RnnoiseStereoState;
 
 /**
  * Return the size of DenoiseState
@@ -92,6 +93,49 @@ RNNOISE_EXPORT void rnnoise_destroy(DenoiseState *st);
  * in and out must be at least rnnoise_get_frame_size() large.
  */
 RNNOISE_EXPORT float rnnoise_process_frame(DenoiseState *st, float *out, const float *in);
+
+/**
+ * Return the size of RnnoiseStereoState
+ */
+RNNOISE_EXPORT int rnnoise_stereo_get_size(void);
+
+/**
+ * Initializes a pre-allocated RnnoiseStereoState
+ *
+ * If model is NULL the default model is used.
+ *
+ * See: rnnoise_stereo_create() and rnnoise_model_from_file()
+ */
+RNNOISE_EXPORT int rnnoise_stereo_init(RnnoiseStereoState *st, RNNModel *model);
+
+/**
+ * Allocate and initialize a RnnoiseStereoState
+ *
+ * If model is NULL the default model is used.
+ *
+ * The returned pointer MUST be freed with rnnoise_stereo_destroy().
+ */
+RNNOISE_EXPORT RnnoiseStereoState *rnnoise_stereo_create(RNNModel *model);
+
+/**
+ * Free a RnnoiseStereoState produced by rnnoise_stereo_create.
+ *
+ * The optional custom model must be freed by rnnoise_model_free() after.
+ */
+RNNOISE_EXPORT void rnnoise_stereo_destroy(RnnoiseStereoState *st);
+
+/**
+ * Denoise one frame of a stereo signal, with fully independent per-channel
+ * state so that model history, gain tracking, and built-in delay follow
+ * each channel's own stream without cross-contamination.
+ *
+ * out_l, out_r, in_l and in_r must each be at least rnnoise_get_frame_size()
+ * samples large.  The caller is responsible for any interleave/deinterleave
+ * of the stereo PCM before and after this call.
+ */
+RNNOISE_EXPORT void rnnoise_stereo_process_frame(RnnoiseStereoState *st,
+                                                 float *out_l, float *out_r,
+                                                 const float *in_l, const float *in_r);
 
 /**
  * Load a model from a memory buffer

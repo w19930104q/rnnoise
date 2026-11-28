@@ -87,6 +87,11 @@ struct DenoiseState {
 
 };
 
+struct RnnoiseStereoState {
+  DenoiseState st_l;
+  DenoiseState st_r;
+};
+
 static void compute_band_energy(float *bandE, const kiss_fft_cpx *X) {
   int i;
   float sum[NB_BANDS+2] = {0};
@@ -502,4 +507,38 @@ float rnnoise_process_frame(DenoiseState *st, float *out, const float *in) {
   RNN_COPY(st->delayed_Exp, Exp, NB_BANDS);
   return vad_prob;
 }
+
+int rnnoise_stereo_get_size(void) {
+  return sizeof(RnnoiseStereoState);
+}
+
+int rnnoise_stereo_init(RnnoiseStereoState *st, RNNModel *model) {
+  int ret;
+  ret = rnnoise_init(&st->st_l, model);
+  if (ret != 0) return ret;
+  ret = rnnoise_init(&st->st_r, model);
+  return ret;
+}
+
+RnnoiseStereoState *rnnoise_stereo_create(RNNModel *model) {
+  RnnoiseStereoState *st;
+  st = malloc(rnnoise_stereo_get_size());
+  if (rnnoise_stereo_init(st, model) != 0) {
+    free(st);
+    return NULL;
+  }
+  return st;
+}
+
+void rnnoise_stereo_destroy(RnnoiseStereoState *st) {
+  free(st);
+}
+
+void rnnoise_stereo_process_frame(RnnoiseStereoState *st,
+                                  float *out_l, float *out_r,
+                                  const float *in_l, const float *in_r) {
+  rnnoise_process_frame(&st->st_l, out_l, in_l);
+  rnnoise_process_frame(&st->st_r, out_r, in_r);
+}
+
 
